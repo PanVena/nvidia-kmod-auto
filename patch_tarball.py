@@ -23,13 +23,14 @@ A backup of the original tarball is kept as <tarball>.orig.
 """
 import io
 import os
+import re
 import shutil
 import sys
 import tarfile
 
 TARBALL_GLOB_PREFIX = "/usr/share/nvidia-580xx-kmod-"
 
-MARKER = "nv_drm_atomic_crtc_create_state"
+MARKER = "__drm_atomic_helper_crtc_state_init(&nv_state->base, crtc);"
 
 OLD_PLANE = """/**
  * nv_drm_plane_atomic_reset - plane state reset hook
@@ -78,20 +79,12 @@ nv_drm_plane_atomic_create_state(struct drm_plane *plane)
         return ERR_PTR(-ENOMEM);
     }
 
-    struct drm_plane_state *state = drm_atomic_helper_plane_create_state(plane);
-
-    if (IS_ERR(state)) {
-        kfree(nv_plane_state);
-        return state;
-    }
-
     /*
-     * The drm atomic helper function allocates a state object that is the wrong
-     * size. Copy its contents into the one we allocated above and replace the
-     * pointer.
+     * The public create helper allocates a plain drm_plane_state, which is too
+     * small for this subclass. Initialize the embedded base in place instead.
      */
-    nv_plane_state->base = *state;
-    kfree(state);
+    __drm_atomic_helper_plane_state_init(&nv_plane_state->base, plane);
+
     return &nv_plane_state->base;
 }"""
 
@@ -140,20 +133,12 @@ nv_drm_atomic_crtc_create_state(struct drm_crtc *crtc)
         return ERR_PTR(-ENOMEM);
     }
 
-    struct drm_crtc_state *state = drm_atomic_helper_crtc_create_state(crtc);
-
-    if (IS_ERR(state)) {
-        kfree(nv_state);
-        return state;
-    }
-
     /*
-     * The drm atomic helper function allocates a state object that is the wrong
-     * size. Copy its contents into the one we allocated above and replace the
-     * pointer.
+     * The public create helper allocates a plain drm_crtc_state, which is too
+     * small for this subclass. Initialize the embedded base in place instead.
      */
-    nv_state->base = *state;
-    kfree(state);
+    __drm_atomic_helper_crtc_state_init(&nv_state->base, crtc);
+
     return &nv_state->base;
 }"""
 
@@ -178,7 +163,7 @@ DRV_FB_HELPER_NEW = """#if defined(NV_DRM_FBDEV_AVAILABLE)
 # member-name suffix -> (idempotency marker, list of (old, new) patches)
 FILE_PATCHES = {
     "nvidia-drm-crtc.c": (
-        "nv_drm_atomic_crtc_create_state",
+        MARKER,
         [
             (OLD_PLANE, NEW_PLANE),
             (OLD_CRTC, NEW_CRTC),
@@ -212,6 +197,22 @@ def patch_text(text, patches):
             text = text.replace(old, new)
             n += 1
     return text, n
+
+
+def patch_atomic_state_create_hooks(text):
+    """Replace old and previously generated state hooks with the safe form."""
+    replacements = 0
+    for pattern, replacement in (
+        (r"static struct drm_plane_state \*\s*\n"
+         r"nv_drm_plane_atomic_create_state\(struct drm_plane \*plane\)\n"
+         r"\{.*?\n\}", NEW_PLANE),
+        (r"static struct drm_crtc_state \*\s*\n"
+         r"nv_drm_atomic_crtc_create_state\(struct drm_crtc \*crtc\)\n"
+         r"\{.*?\n\}", NEW_CRTC),
+    ):
+        text, count = re.subn(pattern, replacement, text, count=1, flags=re.S)
+        replacements += count
+    return text, replacements
 
 
 def main():
@@ -250,7 +251,10 @@ def main():
                 if m.name.endswith(suffix):
                     text = data.decode("utf-8")
                     if marker not in text:
-                        new_text, n = patch_text(text, patches)
+                        if suffix == "nvidia-drm-crtc.c":
+                            new_text, n = patch_atomic_state_create_hooks(text)
+                        else:
+                            new_text, n = patch_text(text, patches)
                         if n == 0:
                             print(f"WARNING: source layout changed, could not patch {m.name}")
                             return 2

@@ -13,6 +13,8 @@
 #
 # Safe to run repeatedly; invoked by the dnf5 actions plugin (after any
 # kernel install) and by a daily systemd timer as a safety net.
+# Set FORCE_REBUILD=1 when an existing module must be replaced, for example
+# during the first installation of this patched kmod setup.
 set -u
 
 PROJ_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,7 +40,7 @@ has_nvidia_module() {
 # must have the module now. Other kernels get theirs when you boot into them
 # (the daily timer / next dnf trigger will pick them up).
 KVER="$(uname -r)"
-if has_nvidia_module "$KVER"; then
+if has_nvidia_module "$KVER" && [ "${FORCE_REBUILD:-0}" != 1 ]; then
     shopt -s nullglob
     for K in /usr/src/kernels/*/; do
         KV="$(basename "$K")"
@@ -51,7 +53,11 @@ if has_nvidia_module "$KVER"; then
     log "running kernel $KVER already has the nvidia module, nothing to do"
     exit 0
 fi
-log "running kernel $KVER is missing the nvidia module"
+if [ "${FORCE_REBUILD:-0}" = 1 ]; then
+    log "forced rebuild requested for running kernel $KVER; existing module will be replaced"
+else
+    log "running kernel $KVER is missing the nvidia module"
+fi
 
 # --- 2. make sure kernel-devel is available for every kernel -------------
 for K in /usr/src/kernels/*/; do

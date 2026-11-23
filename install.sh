@@ -95,7 +95,9 @@ echo "  - safety net: the timer runs the check daily"
 # --- first build -------------------------------------------------------------
 echo
 echo "Running the trigger for the first build (this can take 5-10 minutes)..."
-"$DEST/nvidia-kmod-trigger.sh" || {
+# The installer must replace an already-installed module with the patched
+# build. Normal timer/DNF-triggered runs remain incremental.
+FORCE_REBUILD=1 "$DEST/nvidia-kmod-trigger.sh" || {
   echo "WARNING: first build did not finish successfully."
   echo "Check: /var/cache/akmods/nvidia-580xx/*.failed.log"
   echo "Re-run later: systemctl start nvidia-kmod-trigger.service"

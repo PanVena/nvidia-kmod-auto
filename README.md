@@ -31,6 +31,8 @@ sudo ./install.sh
 
 The installer checks prerequisites, installs missing generic dependencies, installs the trigger and timer, patches the source tarball, and builds the module for the running kernel. The first build can take several minutes.
 
+During the first run, the installer forces a rebuild for the running kernel, so an existing NVIDIA module for that kernel is replaced by the new patched build. It does not remove NVIDIA userspace packages or other driver branches.
+
 Then reboot:
 
 ```bash
