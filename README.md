@@ -29,7 +29,7 @@ The installer installs the generic `akmods` and `libdnf5-plugin-actions` depende
 sudo ./install.sh
 ```
 
-The installer checks prerequisites, installs missing generic dependencies, installs the trigger and timer, patches the source tarball, and builds the module for the running kernel. The first build can take several minutes.
+The installer checks prerequisites, installs missing generic dependencies, installs the trigger and timer, patches the source tarball, and builds missing modules for installed kernels before reboot. The first build can take several minutes.
 
 During the first run, the installer forces a rebuild for the running kernel, so an existing NVIDIA module for that kernel is replaced by the new patched build. It does not remove NVIDIA userspace packages or other driver branches.
 
@@ -47,6 +47,8 @@ lsmod | grep -E 'nvidia|nouveau'
 ```
 
 The `nvidia` modules should be loaded and `nouveau` should not be loaded.
+
+With Secure Boot enabled, the installer checks the akmods signing key and requests MOK enrollment when needed. Set a one-time password in the terminal. At the next boot choose **Enroll MOK → Continue → Yes**, enter that password and reboot again.
 
 ## Manual commands and logs
 

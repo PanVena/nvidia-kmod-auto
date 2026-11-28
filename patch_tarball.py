@@ -201,6 +201,11 @@ def patch_text(text, patches):
 
 def patch_atomic_state_create_hooks(text):
     """Replace old and previously generated state hooks with the safe form."""
+    if OLD_PLANE in text or OLD_CRTC in text:
+        patches = FILE_PATCHES["nvidia-drm-crtc.c"][1]
+        if not all(old in text for old, _ in patches):
+            return text, 0
+        return patch_text(text, patches)
     replacements = 0
     for pattern, replacement in (
         (r"static struct drm_plane_state \*\s*\n"
@@ -224,7 +229,7 @@ def main():
     # check whether patching is needed
     with tarfile.open(tarball, "r:xz") as tin:
         pending = []
-        for m in tin.getmembers():
+        for m in tin:
             for suffix, (marker, patches) in FILE_PATCHES.items():
                 if m.name.endswith(suffix):
                     data = tin.extractfile(m).read().decode("utf-8")
@@ -243,8 +248,8 @@ def main():
         print(f"backup created: {backup}")
 
     tmp = tarball + ".tmp"
-    with tarfile.open(tarball, "r:xz") as tin, tarfile.open(tmp, "w:xz") as tout:
-        for m in tin.getmembers():
+    with tarfile.open(tarball, "r:xz") as tin, tarfile.open(tmp, "w:xz", preset=1) as tout:
+        for m in tin:
             f = tin.extractfile(m)
             data = f.read() if f is not None else b""
             for suffix, (marker, patches) in FILE_PATCHES.items():
@@ -273,16 +278,15 @@ def main():
             m2.linkname = m.linkname
             tout.addfile(m2, io.BytesIO(data))
 
-    shutil.move(tmp, tarball)
-
-    # verify
-    with tarfile.open(tarball, "r:xz") as tin:
-        for m in tin.getmembers():
+    # Verify the completed archive before replacing the installed source.
+    with tarfile.open(tmp, "r:xz") as tin:
+        for m in tin:
             for suffix, (marker, patches) in FILE_PATCHES.items():
                 if m.name.endswith(suffix):
                     data = tin.extractfile(m).read().decode("utf-8")
                     assert marker in data, f"verification failed for {m.name}"
                     break
+    os.replace(tmp, tarball)
     print("tarball patched and verified")
     return 0
 

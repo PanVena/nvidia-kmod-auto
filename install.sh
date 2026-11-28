@@ -28,6 +28,9 @@ command -v python3 >/dev/null 2>&1 || die "python3 is required."
 missing_pkgs=()
 rpm -q akmods >/dev/null 2>&1 || missing_pkgs+=(akmods)
 rpm -q libdnf5-plugin-actions >/dev/null 2>&1 || missing_pkgs+=(libdnf5-plugin-actions)
+if [[ -d /sys/firmware/efi ]] && ! command -v mokutil >/dev/null; then
+    missing_pkgs+=(mokutil)
+fi
 if ((${#missing_pkgs[@]})); then
     echo "Installing required packages: ${missing_pkgs[*]}"
     dnf5 install -y "${missing_pkgs[@]}" || die "could not install required packages"
@@ -53,11 +56,11 @@ install -m 0755 "$PROJ_DIR/nvidia-kmod-trigger.sh" "$DEST/nvidia-kmod-trigger.sh
 install -m 0644 "$PROJ_DIR/patch_tarball.py" "$DEST/patch_tarball.py"
 
 # --- dnf5 actions plugin ---------------------------------------------------
-mkdir -p /etc/dnf/plugins/actions.d
-cat > /etc/dnf/plugins/actions.d/nvidia-kmod.actions <<'EOF'
-post_transaction:kernel-*.x86_64:in::/usr/local/lib/nvidia-kmod-auto/nvidia-kmod-trigger.sh
+mkdir -p /etc/dnf/libdnf5-plugins/actions.d
+cat > /etc/dnf/libdnf5-plugins/actions.d/nvidia-kmod.actions <<'EOF'
+post_transaction:kernel-*.x86_64:in::/usr/bin/systemctl --no-block start nvidia-kmod-trigger.service
 EOF
-echo "dnf5 actions plugin installed: /etc/dnf/plugins/actions.d/nvidia-kmod.actions"
+echo "dnf5 actions plugin installed: /etc/dnf/libdnf5-plugins/actions.d/nvidia-kmod.actions"
 
 # --- systemd safety net ------------------------------------------------------
 cat > /etc/systemd/system/nvidia-kmod-trigger.service <<'EOF'
@@ -97,7 +100,7 @@ echo
 echo "Running the trigger for the first build (this can take 5-10 minutes)..."
 # The installer must replace an already-installed module with the patched
 # build. Normal timer/DNF-triggered runs remain incremental.
-FORCE_REBUILD=1 "$DEST/nvidia-kmod-trigger.sh" || {
+REQUEST_MOK_ENROLLMENT=1 FORCE_REBUILD=1 "$DEST/nvidia-kmod-trigger.sh" || {
   echo "WARNING: first build did not finish successfully."
   echo "Check: /var/cache/akmods/nvidia-580xx/*.failed.log"
   echo "Re-run later: systemctl start nvidia-kmod-trigger.service"
