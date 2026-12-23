@@ -2,70 +2,64 @@
 
 **English** · [Українська](README.uk.md)
 
-Automatically rebuild NVIDIA 580xx akmods after a new Fedora kernel is installed. It is intended for Fedora systems running vanilla kernels whose newer DRM API is not yet supported by the NVIDIA 580.196.07 kmod sources.
+Automatically build and repair NVIDIA 580xx modules for installed Fedora x86_64 kernels. Requires DNF5, systemd, `akmod-nvidia-580xx` and the matching `xorg-x11-drv-nvidia-580xx-kmodsrc`. Each kernel needs its exact `kernel-devel` package available locally or from the configured repositories.
 
-## What it does
+## Install or upgrade
 
-- patches the NVIDIA 580xx kmod source tarball for the kernel 7.4 DRM API;
-- builds the module with `akmods`;
-- runs after kernel transactions through the DNF5 actions plugin;
-- runs a daily systemd timer as a safety net;
-- verifies compressed modules such as `nvidia.ko.xz` correctly.
-
-The original source tarball is preserved as `.orig`. Patching is idempotent.
-
-## Requirements
-
-- Fedora with DNF5 and systemd;
-- the matching `nvidia-580xx-kmodsrc` package from an enabled NVIDIA repository;
-- an installed `akmods` package;
-- kernel development files for the running kernel.
-
-The installer installs the generic `akmods` and `libdnf5-plugin-actions` dependencies when needed. It does not guess or replace the NVIDIA repository or driver branch.
-
-## Installation
+Run from the project directory.
 
 ```bash
 sudo ./install.sh
 ```
 
-The installer checks prerequisites, installs missing generic dependencies, installs the trigger and timer, patches the source tarball, and builds missing modules for installed kernels before reboot. The first build can take several minutes.
+The installer updates the services and triggers, prepares the sources and immediately checks every installed kernel. It leaves healthy modules in place. The first build can take several minutes. If it fails, check the log before rebooting and keep a working kernel available in the boot menu.
 
-During the first run, the installer forces a rebuild for the running kernel, so an existing NVIDIA module for that kernel is replaced by the new patched build. It does not remove NVIDIA userspace packages or other driver branches.
-
-Then reboot:
+After a successful build, reboot if `nouveau` or an older NVIDIA driver is active. The script does not unload the active driver or switch kernels. After reboot, verify the running driver.
 
 ```bash
-sudo reboot
-```
-
-Verify the result:
-
-```bash
+uname -r
 nvidia-smi
 lsmod | grep -E 'nvidia|nouveau'
 ```
 
-The `nvidia` modules should be loaded and `nouveau` should not be loaded.
+With Secure Boot enabled, the installer checks the akmods key and requests enrollment if necessary. Set a one-time password, reboot, select **Enroll MOK → Continue → Yes**, enter the password and reboot again.
 
-With Secure Boot enabled, the installer checks the akmods signing key and requests MOK enrollment when needed. Set a one-time password in the terminal. At the next boot choose **Enroll MOK → Continue → Yes**, enter that password and reboot again.
+## Automatic checks
 
-## Manual commands and logs
+| Event | Action |
+|---|---|
+| DNF5 installs or updates a kernel, kernel-devel, akmod or kmodsrc | Check all installed kernels in the background |
+| Boot, including after an interrupted offline update | Before graphics start, `nvidia-kmod-boot.service` checks the running kernel and builds from local files if needed |
+| Two minutes after boot and 30 minutes after each completed background check | Recheck all kernels, including failed builds and kernels installed outside DNF5 |
+
+For each kernel the trigger checks `nvidia`, `nvidia_modeset`, `nvidia_drm`, `nvidia_uvm` and, when packaged, `nvidia_peermem`. It uses `modinfo` to verify the file, module name, driver version, kernel release in `vermagic` and the signing key when Secure Boot is enabled. Compressed modules are supported.
+
+The trigger tries `depmod` first for a stale index. When a build is needed, it installs or reinstalls the exact `kernel-devel` if necessary, runs `akmods` for one kernel and verifies the result. A kernel-specific failure does not stop the rest of the scan. The trigger does not remove older kernels, change driver branches or configure repositories.
+
+## Compatibility
+
+`patch_tarball.py` adds checks to both source variants so the build selects interfaces from the target kernel headers. Compatibility changes cover DRM state creation, fbdev headers, MSR access, procfs callbacks and memory mapping checks in the open UVM module. NVIDIA 580.196.07 was build-tested with Fedora 45 vanilla kernels 7.4-rc7 and 7.5-rc0.
+
+The archive under `/usr/share` is replaced only after verifying a temporary copy. An existing `.orig` backup is preserved. If the source layout changes, the trigger can try the stock sources when RPM verifies their integrity. Further kernel API changes may need another patch or an updated driver. A successful build alone cannot guarantee GPU operation after boot.
+
+## Diagnostics
 
 ```bash
 sudo systemctl start nvidia-kmod-trigger.service
-sudo systemctl status nvidia-kmod-trigger.service
+systemctl list-timers nvidia-kmod-trigger.timer
+journalctl -b -u nvidia-kmod-boot.service -u nvidia-kmod-trigger.service
+sudo tail -100 /var/log/nvidia-kmod-trigger.log
 ```
 
-- trigger log: `/var/log/nvidia-kmod-trigger.log`;
-- failed akmods builds: `/var/cache/akmods/nvidia-580xx/*.failed.log`.
+Compiler failures are logged in `/var/cache/akmods/nvidia-580xx/*.failed.log`. An idle oneshot service normally shows `inactive (dead)`. To force a rebuild for the running kernel and check all others, run
 
-The service is `Type=oneshot`, so `inactive (dead)` after a successful run is normal.
+```bash
+sudo env FORCE_REBUILD=1 /usr/local/lib/nvidia-kmod-auto/nvidia-kmod-trigger.sh
+```
 
-## Files
+## Tests without root
 
-| File | Purpose |
-|---|---|
-| `install.sh` | installs dependencies, the trigger, and the timer |
-| `nvidia-kmod-trigger.sh` | patches and builds the module |
-| `patch_tarball.py` | applies the kernel compatibility patch |
+```bash
+python3 -m unittest discover -s tests
+bash tests/test_trigger.sh
+```

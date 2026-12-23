@@ -1,31 +1,29 @@
 #!/usr/bin/env bash
-#
-# nvidia-kmod-trigger.sh
-#
-# Automatically rebuilds the nvidia akmod driver when a new kernel is installed.
-#
-set -u
+# Reconcile installed 580xx modules. The early boot pass must not need a network.
+set -uo pipefail
 
 PROJ_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG="/var/log/nvidia-kmod-trigger.log"
+LOG=/var/log/nvidia-kmod-trigger.log
+MODULES=/lib/modules
+SOURCES=/usr/share
+running=$(uname -r)
+mode=${1:---all}
 
-log()  { echo "[nvidia-kmod-trigger] $*" | tee -a "$LOG" 2>/dev/null || echo "[nvidia-kmod-trigger] $*"; }
+log()  { printf '%(%F %T)T [nvidia-kmod] %s\n' -1 "$*" | tee -a "$LOG"; }
 warn() { log "WARNING: $*"; }
 die()  { log "ERROR: $*"; exit 1; }
 
-# akmods may install compressed modules (for example nvidia.ko.xz), and
-# modinfo may not see a freshly installed module until depmod has run.
-nvidia_module_path() {
-    local kernel="$1" path
-    depmod -a "$kernel" >>"$LOG" 2>&1 || return 1
-    path=$(modinfo -k "$kernel" -F filename nvidia 2>>"$LOG") || return 1
-    [[ -f $path ]] || return 1
-    printf '%s\n' "$path"
-}
-
-# Serialize timer, DNF and installer runs before touching the source archive.
+[[ $mode == --boot || $mode == --all ]] || die "usage: $0 [--boot|--all]"
+# Serialize the installer, DNF actions, boot and timer. akmods has its own lock.
 exec 9>/run/nvidia-kmod-trigger.lock || exit 1
 flock 9 || exit 1
+
+akmod=$(rpm -q --qf '%{VERSION}-%{RELEASE}' akmod-nvidia-580xx) ||
+    die "install akmod-nvidia-580xx and its matching kmodsrc first"
+version=${akmod%-*}
+[[ $version =~ ^580[.][0-9.]+$ ]] || die "unexpected akmod version: $akmod"
+source_name="nvidia-580xx-kmod-$version"
+archive="$SOURCES/$source_name/$source_name-x86_64.tar.xz"
 
 cert=
 if [[ -d /sys/firmware/efi ]]; then
@@ -47,56 +45,145 @@ if [[ -d /sys/firmware/efi ]]; then
     esac
 fi
 
-signed_modules() {
-    [[ -n $cert ]] || return 0
-    local module key
-    for module in nvidia nvidia_modeset nvidia_drm nvidia_uvm; do
-        key=$(modinfo -k "$1" -F sig_key "$module") || return 1
-        key=${key//:/}
-        [[ ${key^^} == "${serial^^}" ]] || return 1
+# A successful akmods exit does not mean a module was installed. Read all
+# metadata in one modinfo invocation per module (including compressed .ko).
+verify_modules() {
+    local kernel=$1 module info field value rest path name ver release key
+    local modules=(nvidia nvidia_modeset nvidia_drm nvidia_uvm)
+    if rpm -ql "kmod-nvidia-580xx-$kernel" 2>/dev/null | grep -E '/nvidia-peermem\.ko(\.|$)' >/dev/null; then
+        modules+=(nvidia_peermem)
+    fi
+    for module in "${modules[@]}"; do
+        problem="$module missing or unreadable"
+        info=$(LC_ALL=C modinfo -k "$kernel" "$module" 2>>"$LOG") || return 1
+        path= name= ver= release= key=
+        while read -r field value rest; do
+            case "$field" in
+                filename:) path=$value ;;
+                name:)     name=$value ;;
+                version:)  ver=$value ;;
+                vermagic:) release=$value ;;
+                sig_key:)  key=${value//:/} ;;
+            esac
+        done <<< "$info"
+        [[ -s $path && $name == "$module" ]] || return 1
+        problem="$module vermagic '$release' or driver '$ver' does not match $kernel / $version"
+        [[ $release == "$kernel" && $ver == "$version" ]] || return 1
+        problem="$module signing key mismatch"
+        [[ -z $cert || ${key^^} == "${serial^^}" ]] || return 1
     done
+    problem=
 }
 
-running=$(uname -r)
-targets=()
-for tree in /lib/modules/*; do
-    kernel=${tree##*/}
-    [[ $kernel == "$running" || -f $tree/vmlinuz ]] || continue
-    if [[ $kernel == "$running" && ${FORCE_REBUILD:-0} == 1 ]] || ! nvidia_module_path "$kernel" >/dev/null || ! signed_modules "$kernel"; then
-        targets+=("$kernel")
+headers_ready() {
+    local kernel=$1 dir
+    for dir in "$MODULES/$kernel/build" "/usr/src/kernels/$kernel"; do
+        [[ -f $dir/Makefile && -s $dir/Module.symvers && -r $dir/include/config/kernel.release ]] &&
+            [[ $(<"$dir/include/config/kernel.release") == "$kernel" ]] && return 0
+    done
+    return 1
+}
+
+ensure_headers() {
+    local kernel=$1 action=install
+    headers_ready "$kernel" && return 0
+    if [[ $mode == --boot ]]; then
+        warn "$kernel: headers missing, deferring package installation to the background check"
+        return 1
     fi
-done
-if (( ${#targets[@]} )); then
-    python3 "$PROJ_DIR/patch_tarball.py" >>"$LOG" 2>&1 || die "failed to patch the kmodsrc tarball (see $LOG)"
-fi
-status=0
-for kernel in "${targets[@]}"; do
-    if [[ ! -f /lib/modules/$kernel/build/Makefile ]]; then
-        dnf5 install -y "kernel-devel-$kernel" >>"$LOG" 2>&1 || {
-            warn "could not install kernel-devel-$kernel"
-            status=1
-            continue
-        }
+    if rpm -q "kernel-devel-$kernel" >/dev/null 2>&1; then
+        action=reinstall
     fi
-    args=(--force --kernels "$kernel" --akmod nvidia-580xx)
-    # akmods --rebuild invokes DNF reinstall, which skips absent packages.
-    if rpm -q "kmod-nvidia-580xx-$kernel" >/dev/null 2>&1; then
+    log "$kernel: dnf5 $action kernel-devel-$kernel"
+    if ! dnf5 "$action" -y "kernel-devel-$kernel" >>"$LOG" 2>&1 || ! headers_ready "$kernel"; then
+        warn "$kernel: matching kernel-devel unavailable or incomplete"
+        return 1
+    fi
+}
+
+prepare_source() {
+    [[ $source_ready == 1 ]] && return 0
+    [[ -f $archive ]] || die "missing $archive (xorg-x11-drv-nvidia-580xx-kmodsrc)"
+    log "preparing NVIDIA $version sources"
+    if ! python3 "$PROJ_DIR/patch_tarball.py" "$archive" >>"$LOG" 2>&1; then
+        # A later driver may already support the kernel. Only fall back to
+        # pristine sources verified against the installed package.
+        if [[ $(rpm -qf --qf '%{NAME}' "$archive") == xorg-x11-drv-nvidia-580xx-kmodsrc ]] &&
+           rpm -V --noscripts xorg-x11-drv-nvidia-580xx-kmodsrc >>"$LOG" 2>&1; then
+            warn "patch unavailable, trying unmodified RPM sources (see $LOG)"
+        else
+            die "could not prepare or verify $archive (see $LOG)"
+        fi
+    fi
+    source_ready=1
+}
+
+repair_kernel() {
+    local kernel=$1 installed problem
+    local args=(--force --kernels "$kernel" --akmod nvidia-580xx)
+    installed=$(rpm -q --qf '%{VERSION}-%{RELEASE}' "kmod-nvidia-580xx-$kernel" 2>/dev/null) || installed=
+    if [[ $kernel == "$running" && ${FORCE_REBUILD:-0} == 1 ]]; then
+        problem="forced rebuild"
+    elif [[ -n $installed && $installed != "$akmod" ]]; then
+        problem="kmod $installed differs from akmod $akmod"
+    elif verify_modules "$kernel"; then
+        return 0
+    elif [[ -d $MODULES/$kernel/extra/nvidia-580xx ]] &&
+         depmod -a "$kernel" >>"$LOG" 2>&1 && verify_modules "$kernel"; then
+        log "$kernel: repaired module index"
+        return 0
+    fi
+
+    log "$kernel: $problem"
+    ensure_headers "$kernel" || return 1
+    prepare_source
+    # --rebuild uses dnf reinstall. A new kernel or a new driver version
+    # needs dnf install instead, even if an older kmod RPM is present.
+    if [[ $installed == "$akmod" ]]; then
         args+=(--rebuild)
     fi
-    log "building NVIDIA 580xx for $kernel"
+    log "$kernel: building NVIDIA $akmod"
     if ! akmods "${args[@]}" >>"$LOG" 2>&1; then
-        warn "akmods failed for $kernel (see $LOG)"
-    elif ! module_path=$(nvidia_module_path "$kernel"); then
-        warn "akmods finished but could not verify the installed nvidia module for $kernel (see /var/cache/akmods/nvidia-580xx/*$kernel.log)"
-    elif ! signed_modules "$kernel"; then
-        warn "NVIDIA module signing key mismatch for $kernel"
-    else
-        log "verified NVIDIA module for $kernel: $module_path"
-        continue
+        warn "$kernel: akmods failed (see /var/cache/akmods/nvidia-580xx/*$kernel.failed.log)"
+        return 1
     fi
-    status=1
+    if ! depmod -a "$kernel" >>"$LOG" 2>&1; then
+        warn "$kernel: depmod failed"
+        return 1
+    fi
+    if ! verify_modules "$kernel"; then
+        warn "$kernel: verification failed after akmods: $problem"
+        return 1
+    fi
+    if [[ $(rpm -q --qf '%{VERSION}-%{RELEASE}' "kmod-nvidia-580xx-$kernel") != "$akmod" ]]; then
+        warn "$kernel: expected kmod RPM $akmod was not installed"
+        return 1
+    fi
+    log "$kernel: verified NVIDIA $version"
+    if [[ $kernel == "$running" && -d /sys/module/nouveau ]]; then
+        log "nouveau is in use, reboot to activate NVIDIA"
+    fi
+}
+
+source_ready=0
+status=0
+# Prepare on installation even if all installed kernels are already healthy.
+if [[ ${PREPARE_SOURCE:-0} == 1 ]]; then
+    prepare_source
+fi
+kernels=("$running")
+if [[ $mode == --all ]]; then
+    for tree in "$MODULES"/*; do
+        kernel=${tree##*/}
+        [[ $kernel != "$running" && -d $tree ]] || continue
+        [[ -f $tree/vmlinuz || -f /boot/vmlinuz-$kernel ]] || continue
+        kernels+=("$kernel")
+    done
+fi
+for kernel in "${kernels[@]}"; do
+    repair_kernel "$kernel" || status=1
 done
-(( status == 0 )) || exit "$status"
+
 if [[ -n $cert ]] && ! mokutil --test-key "$cert" >/dev/null; then
     if [[ ${REQUEST_MOK_ENROLLMENT:-0} == 1 && -t 0 ]]; then
         log "Set a one-time password for enrollment of $cert"
@@ -106,3 +193,4 @@ if [[ -n $cert ]] && ! mokutil --test-key "$cert" >/dev/null; then
         die "MOK enrollment required. Run sudo mokutil --import '$cert' in a terminal, then reboot and select Enroll MOK."
     fi
 fi
+exit "$status"

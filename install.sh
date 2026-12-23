@@ -1,108 +1,102 @@
 #!/usr/bin/env bash
-#
-# install.sh — installs the automatic nvidia-kmod trigger.
-#
-#   * copies the trigger scripts to /usr/local/lib/nvidia-kmod-auto/
-#   * registers a dnf5 actions plugin: after any transaction that installs
-#     or upgrades a kernel-*.x86_64 package, the trigger runs automatically
-#   * installs a daily systemd timer as a safety net (catches kernels
-#     installed via rpm -i, or failed previous builds)
-#
-# Run as root.
-set -eu
+# Install or upgrade the Fedora 580xx automatic build and repair services.
+set -euo pipefail
 
 PROJ_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEST="/usr/local/lib/nvidia-kmod-auto"
-
-[ "$(id -u)" -eq 0 ] || { echo "run as root"; exit 1; }
+DEST=/usr/local/lib/nvidia-kmod-auto
+UNITS=/etc/systemd/system
+ACTIONS=/etc/dnf/libdnf5-plugins/actions.d
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-command -v dnf5 >/dev/null 2>&1 || die "dnf5 is required (this installer supports Fedora/dnf5)."
-command -v systemctl >/dev/null 2>&1 || die "systemd is required."
-command -v python3 >/dev/null 2>&1 || die "python3 is required."
+[[ $(id -u) == 0 ]] || die "run as root"
+[[ $(uname -m) == x86_64 ]] || die "this installer supports Fedora x86_64"
+for cmd in dnf5 systemctl python3 rpm; do
+    command -v "$cmd" >/dev/null || die "$cmd is required"
+done
 
-# Install only the generic build/runtime dependencies. The NVIDIA kmodsrc
-# package is intentionally not guessed: its exact package name depends on the
-# enabled NVIDIA repository and driver branch.
-missing_pkgs=()
-rpm -q akmods >/dev/null 2>&1 || missing_pkgs+=(akmods)
-rpm -q libdnf5-plugin-actions >/dev/null 2>&1 || missing_pkgs+=(libdnf5-plugin-actions)
-if [[ -d /sys/firmware/efi ]] && ! command -v mokutil >/dev/null; then
-    missing_pkgs+=(mokutil)
+# Never change the driver branch or repository automatically.
+version=$(rpm -q --qf '%{VERSION}' akmod-nvidia-580xx) ||
+    die "install akmod-nvidia-580xx and its matching xorg-x11-drv-nvidia-580xx-kmodsrc first"
+name=nvidia-580xx-kmod-$version
+[[ -r /usr/src/akmods/nvidia-580xx-kmod.latest && -r /usr/share/$name/$name-x86_64.tar.xz ]] ||
+    die "missing akmod or matching kmodsrc for 580xx $version"
+
+missing=()
+for pkg in akmods libdnf5-plugin-actions; do
+    rpm -q "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+done
+if [[ -d /sys/firmware/efi ]]; then
+    for cmd in mokutil openssl; do
+        command -v "$cmd" >/dev/null || missing+=("$cmd")
+    done
 fi
-if ((${#missing_pkgs[@]})); then
-    echo "Installing required packages: ${missing_pkgs[*]}"
-    dnf5 install -y "${missing_pkgs[@]}" || die "could not install required packages"
-fi
-
-running_kernel="$(uname -r)"
-if ! rpm -q "kernel-devel-${running_kernel}" >/dev/null 2>&1; then
-    echo "Installing kernel development files for ${running_kernel}"
-    dnf5 install -y "kernel-devel-${running_kernel}" || die "could not install kernel-devel-${running_kernel}"
-fi
-
-shopt -s nullglob
-kmodsrc=(/usr/share/nvidia-580xx-kmod-*/nvidia-580xx-kmod-*-x86_64.tar.xz)
-shopt -u nullglob
-((${#kmodsrc[@]})) || die "NVIDIA 580xx kmodsrc tarball not found. Install the matching nvidia-580xx-kmodsrc package first."
-
-if ! compgen -G "/usr/src/kernels/*" >/dev/null; then
-    die "no kernel-devel tree found under /usr/src/kernels"
+if ((${#missing[@]})); then
+    dnf5 install -y "${missing[@]}"
 fi
 
-mkdir -p "$DEST"
-install -m 0755 "$PROJ_DIR/nvidia-kmod-trigger.sh" "$DEST/nvidia-kmod-trigger.sh"
-install -m 0644 "$PROJ_DIR/patch_tarball.py" "$DEST/patch_tarball.py"
+install -d "$DEST/compat" "$ACTIONS" "$UNITS"
+install -m 0644 "$PROJ_DIR"/compat/{conftest.inc,msr.h,procfs.h} "$DEST/compat/"
+install -m 0644 "$PROJ_DIR/patch_tarball.py" "$DEST/"
+install -m 0755 "$PROJ_DIR/nvidia-kmod-trigger.sh" "$DEST/"
 
-# --- dnf5 actions plugin ---------------------------------------------------
-mkdir -p /etc/dnf/libdnf5-plugins/actions.d
-cat > /etc/dnf/libdnf5-plugins/actions.d/nvidia-kmod.actions <<'EOF'
-post_transaction:kernel-*.x86_64:in::/usr/bin/systemctl --no-block start nvidia-kmod-trigger.service
-EOF
-echo "dnf5 actions plugin installed: /etc/dnf/libdnf5-plugins/actions.d/nvidia-kmod.actions"
+# DNF still holds the transaction lock in this callback. Never wait here.
+cat > "$ACTIONS/nvidia-kmod.actions" <<'ACTIONS'
+post_transaction:kernel-*.x86_64:in:enabled=host-only:/usr/bin/systemctl --no-block start nvidia-kmod-trigger.service
+post_transaction:akmod-nvidia-580xx:in:enabled=host-only:/usr/bin/systemctl --no-block start nvidia-kmod-trigger.service
+post_transaction:xorg-x11-drv-nvidia-580xx-kmodsrc:in:enabled=host-only:/usr/bin/systemctl --no-block start nvidia-kmod-trigger.service
+ACTIONS
 
-# --- systemd safety net ------------------------------------------------------
-cat > /etc/systemd/system/nvidia-kmod-trigger.service <<'EOF'
+# Offline updates can reboot immediately after the RPM transaction.
+# Prepare only the running kernel before Fedora tries its fallback driver.
+cat > "$UNITS/nvidia-kmod-boot.service" <<'UNIT'
 [Unit]
-Description=Rebuild nvidia akmod driver for new kernels
-After=network.target
+Description=Repair NVIDIA 580xx for the running kernel before graphics start
+Wants=akmods-keygen.target
+After=akmods-keygen.target
+Before=akmods.service nvidia-fallback.service display-manager.service
+ConditionPathExists=/usr/src/akmods/nvidia-580xx-kmod.latest
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/lib/nvidia-kmod-auto/nvidia-kmod-trigger.sh
-EOF
+ExecStart=/usr/local/lib/nvidia-kmod-auto/nvidia-kmod-trigger.sh --boot
+TimeoutStartSec=15min
 
-cat > /etc/systemd/system/nvidia-kmod-trigger.timer <<'EOF'
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat > "$UNITS/nvidia-kmod-trigger.service" <<'UNIT'
 [Unit]
-Description=Daily check for new kernels needing the nvidia driver
+Description=Verify and repair NVIDIA 580xx for all installed kernels
+After=network.target nvidia-kmod-boot.service akmods.service
+ConditionPathExists=/usr/src/akmods/nvidia-580xx-kmod.latest
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/nvidia-kmod-auto/nvidia-kmod-trigger.sh --all
+TimeoutStartSec=1h
+UNIT
+
+cat > "$UNITS/nvidia-kmod-trigger.timer" <<'UNIT'
+[Unit]
+Description=Retry incomplete NVIDIA kernel builds and check installed modules
 
 [Timer]
-OnCalendar=daily
-Persistent=true
+OnBootSec=2min
+OnUnitInactiveSec=30min
+AccuracySec=30s
 
 [Install]
 WantedBy=timers.target
-EOF
+UNIT
 
 systemctl daemon-reload
-systemctl enable --now nvidia-kmod-trigger.timer
-echo "systemd timer installed: nvidia-kmod-trigger.timer"
+systemctl enable nvidia-kmod-boot.service nvidia-kmod-trigger.timer
+systemctl restart nvidia-kmod-trigger.timer
 
-echo
-echo "Installation complete."
-echo "  - dnf: any 'dnf install kernel-...' now triggers a driver rebuild automatically"
-echo "  - manual run: systemctl start nvidia-kmod-trigger.service"
-echo "  - safety net: the timer runs the check daily"
-
-# --- first build -------------------------------------------------------------
-echo
-echo "Running the trigger for the first build (this can take 5-10 minutes)..."
-# The installer must replace an already-installed module with the patched
-# build. Normal timer/DNF-triggered runs remain incremental.
-REQUEST_MOK_ENROLLMENT=1 FORCE_REBUILD=1 "$DEST/nvidia-kmod-trigger.sh" || {
-  echo "WARNING: first build did not finish successfully."
-  echo "Check: /var/cache/akmods/nvidia-580xx/*.failed.log"
-  echo "Re-run later: systemctl start nvidia-kmod-trigger.service"
-  exit 1
-}
+echo "Checking all installed kernels. The first build can take several minutes."
+if ! PREPARE_SOURCE=1 REQUEST_MOK_ENROLLMENT=1 "$DEST/nvidia-kmod-trigger.sh" --all; then
+    die "Automatic retries enabled. Check /var/log/nvidia-kmod-trigger.log and /var/cache/akmods/nvidia-580xx/*.failed.log"
+fi
+echo "NVIDIA modules verified. Reboot if the old driver or nouveau is active."
